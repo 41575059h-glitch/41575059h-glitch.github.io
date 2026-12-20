@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>五子棋</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 30%, #3a2d1f, #191209 75%);
+    font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+    padding: 16px;
+  }
+  #game {
+    aspect-ratio: 700 / 760;
+    width: min(700px, 94vw, calc((100vh - 70px) * 700 / 760));
+    height: auto;
+    border-radius: 6px;
+    box-shadow: 0 14px 50px rgba(0,0,0,0.65);
+  }
+  .hint { margin-top: 10px; color: #c9b391; font-size: 14px; user-select: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="hint">快捷鍵：R / 空白鍵 ＝ 重新開始（僅對局中）</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ----------------------------- 常數 -----------------------------
+  const SCREEN_WIDTH = 700, SCREEN_HEIGHT = 760;
+  const EMPTY = 0, BLACK = 1, WHITE = 2;
+  const PLAYING = 0, BLACK_WINS = 1, WHITE_WINS = 2, DRAW = 3;
+  const FONT = '"Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif';
+  const DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  const SIZES = [9, 13, 15, 19];
+
+  const BTN = {
+    size:    [ { x: 80, y: 330, w: 120, h: 84 }, { x: 220, y: 330, w: 120, h: 84 },
+               { x: 360, y: 330, w: 120, h: 84 }, { x: 500, y: 330, w: 120, h: 84 } ],
+    single:  { x: 150, y: 320, w: 400, h: 84 },
+    pvp:     { x: 150, y: 430, w: 400, h: 84 },
+    black:   { x: 110, y: 300, w: 220, h: 220 },
+    white:   { x: 370, y: 300, w: 220, h: 220 },
+    back:    { x: 290, y: 560, w: 120, h: 44 },
+    toMenu:  { x: 425, y: 690, w: 105, h: 44 },
+    restart: { x: 540, y: 690, w: 130, h: 44 },
+    again:   { x: 185, y: 405, w: 150, h: 50 },
+    omenu:   { x: 365, y: 405, w: 150, h: 50 }
+  };
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // ----------------------------- 狀態 -----------------------------
+  let screen = 'size';            // size | mode | color | game
+  let pendingSize = 19;
+  let mode = 'pvp';               // pvp | pve
+  let humanColor = BLACK, aiColor = WHITE;
+  let N = 19, cell = 32, span = 576, offX = 62, offY = 62, stoneR = 14;
+  let board = [], currentPlayer = BLACK, gameState = PLAYING;
+  let lastMoveRow = -1, lastMoveCol = -1, moveCount = 0;
+  let winLine = null, overlayVisible = false, aiThinking = false;
+  let winAnimStart = 0, flashStart = 0, overlayStart = 0;
+  let hoverKey = null, pressedKey = null, hoverRC = null;
+  let confetti = [];
+  let aiTimeout = null, overlayTimeout = null;
+  let deskCanvas = null, woodCanvas = null, boardCanvas = null;
+
+  // ----------------------------- 音效 (WebAudio 合成) -----------------------------
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  }
+  function tone(freq, dur, type, vol, when) {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime + (when || 0);
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+  function playStone() {
+    if (!audioCtx) return;
+    const len = Math.floor(0.06 * audioCtx.sampleRate);
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    const f = audioCtx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1800;
+    const g = audioCtx.createGain(); g.gain.value = 0.5;
+    src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start();
+    tone(160, 0.08, 'sine', 0.3);
+  }
+  function playWin() {
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => tone(f, 0.35, 'triangle', 0.25, i * 0.12));
+    tone(1046.5, 0.7, 'triangle', 0.20, 0.55);
+    tone(1318.5, 0.7, 'triangle', 0.16, 0.55);
+    tone(1567.98, 0.8, 'triangle', 0.14, 0.55);
+    tone(2093, 0.5, 'sine', 0.10, 0.75);
+    tone(2637, 0.45, 'sine', 0.08, 0.9);
+  }
+  function playDraw() { tone(392, 0.5, 'sine', 0.2); tone(330, 0.5, 'sine', 0.15, 0.05); }
+  function playClick() { tone(700, 0.07, 'sine', 0.15); }
+
+  // ----------------------------- 工具 -----------------------------
+  function layout() {
+    cell = Math.floor(576 / (N - 1));
+    span = (N - 1) * cell;
+    offX = Math.round((SCREEN_WIDTH - span) / 2);
+    offY = Math.round(62 + (576 - span) / 2);
+    stoneR = Math.round(cell * 0.45);
+  }
+  function starPoints() {
+    if (N === 19) return [3, 9, 15];
+    if (N === 15) return [3, 7, 11];
+    if (N === 13) return [3, 6, 9];
+    return [2, 4, 6];
+  }
+  function boardToScreen(row, col) {
+    return { x: offX + col * cell, y: offY + row * cell };
+  }
+  function inB(r, c) { return r >= 0 && r < N && c >= 0 && c < N; }
+  function pointInRect(x, y, rc) {
+    return x >= rc.x && x <= rc.x + rc.w && y >= rc.y && y <= rc.y + rc.h;
+  }
+  function randInt(min, max) { return min + Math.floor(Math.random() * (max - min + 1)); }
+  function easeOutBack(t) {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  function roundRect(g, x, y, w, h, r) {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+  // ----------------------------- 背景桌面（預繪） -----------------------------
+  function buildDesk() {
+    deskCanvas = document.createElement('canvas');
+    deskCanvas.width = SCREEN_WIDTH; deskCanvas.height = SCREEN_HEIGHT;
+    const g = deskCanvas.getContext('2d');
+    const rg = g.createRadialGradient(350, 260, 60, 350, 380, 620);
+    rg.addColorStop(0, '#4a3826'); rg.addColorStop(0.55, '#33261a'); rg.addColorStop(1, '#171008');
+    g.fillStyle = rg; g.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    // 細微布紋
+    g.globalAlpha = 0.05;
+    for (let i = 0; i < 900; i++) {
+      g.fillStyle = Math.random() > 0.5 ? '#000' : '#fff';
+      g.fillRect(Math.random() * SCREEN_WIDTH, Math.random() * SCREEN_HEIGHT, 1, 1);
+    }
+    g.globalAlpha = 1;
+  }
+
+  // ----------------------------- 木紋（預繪，指定尺寸） -----------------------------
+  function buildWood(w, h, seed) {
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const g = cv.getContext('2d');
+    let rnd = seed || 7;
+    const rand = () => { rnd = (rnd * 16807) % 2147483647; return rnd / 2147483647; };
+    // 底色漸層
+    const base = g.createLinearGradient(0, 0, 0, h);
+    base.addColorStop(0, '#e8b877'); base.addColorStop(0.5, '#d9a55f'); base.addColorStop(1, '#c9924e');
+    g.fillStyle = base; g.fillRect(0, 0, w, h);
+    // 年輪條紋
+    for (let y = 0; y < h; y += 2) {
+      const t = y / h;
+      const wave = Math.sin(t * 22 + Math.sin(t * 7.3) * 2.2) * 0.5 + 0.5;
+      const a = 0.04 + wave * 0.10 + rand() * 0.03;
+      g.fillStyle = 'rgba(120, 72, 30, ' + a.toFixed(3) + ')';
+      g.fillRect(0, y, w, 2);
+    }
+    // 細紋（水平細線）
+    for (let i = 0; i < h * 1.6; i++) {
+      const y = rand() * h, x = rand() * w, len = 20 + rand() * 90;
+      g.strokeStyle = 'rgba(105, 62, 25, ' + (0.03 + rand() * 0.08).toFixed(3) + ')';
+      g.lineWidth = rand() > 0.8 ? 1.4 : 0.7;
+      g.beginPath(); g.moveTo(x, y);
+      g.bezierCurveTo(x + len * 0.3, y + (rand() - 0.5) * 3, x + len * 0.7, y + (rand() - 0.5) * 3, x + len, y);
+      g.stroke();
+    }
+    // 木節
+    const knots = 2 + Math.floor(rand() * 2);
+    for (let k = 0; k < knots; k++) {
+      const kx = rand() * w, ky = rand() * h, kr = 5 + rand() * 9;
+      for (let ring = 4; ring >= 1; ring--) {
+        g.strokeStyle = 'rgba(100, 58, 22, ' + (0.10 + ring * 0.03).toFixed(2) + ')';
+        g.lineWidth = 1.2;
+        g.beginPath();
+        g.ellipse(kx, ky, kr * ring * 0.32, kr * ring * 0.22, rand() * 0.6, 0, Math.PI * 2);
+        g.stroke();
+      }
+    }
+    // 頂部受光
+    const top = g.createLinearGradient(0, 0, 0, h * 0.5);
+    top.addColorStop(0, 'rgba(255, 240, 200, 0.20)'); top.addColorStop(1, 'rgba(255, 240, 200, 0)');
+    g.fillStyle = top; g.fillRect(0, 0, w, h * 0.5);
+    // 邊緣暗角
+    const vg = g.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.72);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(60,30,8,0.28)');
+    g.fillStyle = vg; g.fillRect(0, 0, w, h);
+    return cv;
+  }
+
+  // ----------------------------- 棋盤（含厚度、投影、刻線、星位） -----------------------------
+  let slab = { x: 0, y: 0, w: 0, h: 0, th: 16, margin: 30 };
+  function buildBoard() {
+    slab.margin = Math.round(cell * 0.95);
+    slab.th = Math.max(12, Math.round(cell * 0.5));
+    slab.x = offX - slab.margin; slab.y = offY - slab.margin;
+    slab.w = span + slab.margin * 2; slab.h = span + slab.margin * 2;
+    woodCanvas = buildWood(slab.w, slab.h, N * 131 + 7);
+    boardCanvas = document.createElement('canvas');
+    boardCanvas.width = SCREEN_WIDTH; boardCanvas.height = SCREEN_HEIGHT;
+    const g = boardCanvas.getContext('2d');
+    const rad = 10;
+
+    // 投影
+    g.save();
+    g.shadowColor = 'rgba(0,0,0,0.55)';
+    g.shadowBlur = 26; g.shadowOffsetX = 10; g.shadowOffsetY = 16;
+    g.fillStyle = 'rgba(0,0,0,0.9)';
+    roundRect(g, slab.x, slab.y + slab.th, slab.w, slab.h, rad); g.fill();
+    g.restore();
+
+    // 側面（厚度）
+    const side = g.createLinearGradient(0, slab.y + slab.h, 0, slab.y + slab.h + slab.th);
+    side.addColorStop(0, '#8a5a28'); side.addColorStop(0.6, '#6e451d'); side.addColorStop(1, '#4c2f12');
+    g.fillStyle = side;
+    roundRect(g, slab.x, slab.y + slab.th * 0.5, slab.w, slab.h + slab.th * 0.5, rad); g.fill();
+    // 側面 wood 紋
+    g.save();
+    roundRect(g, slab.x, slab.y + slab.th * 0.5, slab.w, slab.h + slab.th * 0.5, rad); g.clip();
+    g.globalAlpha = 0.25;
+    for (let i = 0; i < 30; i++) {
+      g.strokeStyle = 'rgba(40,22,8,0.5)'; g.lineWidth = 0.8;
+      const y = slab.y + slab.h + Math.random() * slab.th;
+      g.beginPath(); g.moveTo(slab.x, y); g.lineTo(slab.x + slab.w, y + (Math.random() - 0.5) * 2); g.stroke();
+    }
+    g.restore();
+
+    // 桌面
+    g.save();
+    roundRect(g, slab.x, slab.y, slab.w, slab.h, rad); g.clip();
+    g.drawImage(woodCanvas, slab.x, slab.y);
+    // 上緣內高光、下緣內暗角（浮雕感）
+    g.strokeStyle = 'rgba(255,235,190,0.55)'; g.lineWidth = 2;
+    roundRect(g, slab.x + 1, slab.y + 1, slab.w - 2, slab.h - 2, rad); g.stroke();
+    g.strokeStyle = 'rgba(70,40,12,0.5)'; g.lineWidth = 2;
+    roundRect(g, slab.x + 3, slab.y + 3, slab.w - 6, slab.h - 6, rad - 2); g.stroke();
+    g.restore();
+
+    // 刻線棋盤格：暗線 + 下方微亮線
+    g.lineWidth = 1;
+    for (let i = 0; i < N; i++) {
+      const p = offX + i * cell, q = offY + i * cell;
+      const edge = (i === 0 || i === N - 1);
+      g.strokeStyle = edge ? 'rgba(45,25,8,0.95)' : 'rgba(55,32,10,0.8)';
+      g.lineWidth = edge ? 1.8 : 1.1;
+      g.beginPath(); g.moveTo(p, offY); g.lineTo(p, offY + span); g.stroke();
+      g.beginPath(); g.moveTo(offX, q); g.lineTo(offX + span, q); g.stroke();
+      if (!edge) {
+        g.strokeStyle = 'rgba(255,230,180,0.28)'; g.lineWidth = 1;
+        g.beginPath(); g.moveTo(p + 1, offY); g.lineTo(p + 1, offY + span); g.stroke();
+        g.beginPath(); g.moveTo(offX, q + 1); g.lineTo(offX + span, q + 1); g.stroke();
+      }
+    }
+    // 星位（凹陷感）
+    for (const r of starPoints()) for (const c of starPoints()) {
+      if ((r === 0 || r === N - 1) && (c === 0 || c === N - 1)) continue;
+      const p = boardToScreen(r, c);
+      const sr = Math.max(2.5, cell * 0.13);
+      g.fillStyle = 'rgba(40,22,6,0.9)';
+      g.beginPath(); g.arc(p.x, p.y, sr, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = 'rgba(255,230,180,0.35)'; g.lineWidth = 1;
+      g.beginPath(); g.arc(p.x, p.y + 0.8, sr, 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
+    }
+  }
+
+  // ----------------------------- 棋子 -----------------------------
+  function drawStone(g, x, y, color, r, alpha) {
+    g.save();
+    if (alpha !== undefined) g.globalAlpha = alpha;
+    // 接觸陰影
+    g.fillStyle = 'rgba(0,0,0,0.35)';
+    g.beginPath(); g.ellipse(x + r * 0.12, y + r * 0.22, r * 0.98, r * 0.82, 0, 0, Math.PI * 2); g.fill();
+    if (color === BLACK) {
+      const rg = g.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r * 1.15);
+      rg.addColorStop(0, '#6a6a72'); rg.addColorStop(0.35, '#2c2c33'); rg.addColorStop(0.8, '#101014'); rg.addColorStop(1, '#050507');
+      g.fillStyle = rg;
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+      // 高光
+      g.fillStyle = 'rgba(255,255,255,0.75)';
+      g.beginPath(); g.ellipse(x - r * 0.35, y - r * 0.42, r * 0.22, r * 0.13, -0.6, 0, Math.PI * 2); g.fill();
+      // 底部反射
+      g.strokeStyle = 'rgba(180,190,210,0.25)'; g.lineWidth = 1.2;
+      g.beginPath(); g.arc(x, y, r * 0.86, 0.25 * Math.PI, 0.75 * Math.PI); g.stroke();
+    } else {
+      const rg = g.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r * 1.15);
+      rg.addColorStop(0, '#ffffff'); rg.addColorStop(0.5, '#f2ede2'); rg.addColorStop(0.85, '#d8d0c0'); rg.addColorStop(1, '#b8ae9a');
+      g.fillStyle = rg;
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = 'rgba(90,80,60,0.35)'; g.lineWidth = 1;
+      g.beginPath(); g.arc(x, y, r - 0.5, 0, Math.PI * 2); g.stroke();
+      // 珍珠光
+      g.fillStyle = 'rgba(255,255,255,0.9)';
+      g.beginPath(); g.ellipse(x - r * 0.32, y - r * 0.4, r * 0.26, r * 0.15, -0.6, 0, Math.PI * 2); g.fill();
+    }
+    g.restore();
+  }
+
+  // ----------------------------- 按鈕（斜面木牌） -----------------------------
+  function drawButton(g, key, label, opts) {
+    opts = opts || {};
+    const rc = opts.rect;
+    if (!rc) return;
+    const hover = hoverKey === key, pressed = pressedKey === key;
+    const dy = pressed ? 2 : (hover ? -2 : 0);
+    const x = rc.x, y = rc.y + dy, w = rc.w, h = rc.h;
+    const rad = Math.min(12, h * 0.3);
+    g.save();
+    // 投影
+    g.shadowColor = 'rgba(0,0,0,' + (pressed ? 0.3 : 0.5) + ')';
+    g.shadowBlur = pressed ? 6 : 12; g.shadowOffsetY = pressed ? 3 : 6;
+    // 主體
+    const bg = g.createLinearGradient(0, y, 0, y + h);
+    if (pressed) { bg.addColorStop(0, '#9c6c34'); bg.addColorStop(1, '#7a4f22'); }
+    else if (hover) { bg.addColorStop(0, '#f0c184'); bg.addColorStop(0.5, '#dda863'); bg.addColorStop(1, '#c08a45'); }
+    else { bg.addColorStop(0, '#e2b071'); bg.addColorStop(0.5, '#cf9a55'); bg.addColorStop(1, '#b07f3e'); }
+    g.fillStyle = bg;
+    roundRect(g, x, y, w, h, rad); g.fill();
+    g.shadowColor = 'transparent';
+    // 外框
+    g.strokeStyle = 'rgba(60,35,10,0.85)'; g.lineWidth = 2;
+    roundRect(g, x, y, w, h, rad); g.stroke();
+    // 上緣高光
+    g.strokeStyle = 'rgba(255,240,205,0.6)'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x + rad, y + 2); g.lineTo(x + w - rad, y + 2); g.stroke();
+    // 下緣暗線
+    g.strokeStyle = 'rgba(70,42,14,0.5)'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x + rad, y + h - 2); g.lineTo(x + w - rad, y + h - 2); g.stroke();
+    // 文字
+    g.fillStyle = opts.textColor || '#3a2408';
+    g.font = (opts.font || 'bold ' + Math.round(h * 0.34) + 'px') + ' ' + FONT;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.shadowColor = 'rgba(255,240,210,0.4)'; g.shadowOffsetY = 1; g.shadowBlur = 0;
+    g.fillText(label, x + w / 2, y + h / 2 + 1);
+    g.restore();
+  }
+  // ----------------------------- 選單畫面 -----------------------------
+  function drawTitle(g, text, sub) {
+    g.save();
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = 'bold 52px ' + FONT;
+    g.shadowColor = 'rgba(0,0,0,0.6)'; g.shadowBlur = 8; g.shadowOffsetY = 3;
+    const tg = g.createLinearGradient(0, 90, 0, 150);
+    tg.addColorStop(0, '#ffe9b8'); tg.addColorStop(1, '#d9a55f');
+    g.fillStyle = tg;
+    g.fillText(text, 350, 120);
+    if (sub) {
+      g.font = '18px ' + FONT; g.fillStyle = '#c9b391'; g.shadowBlur = 4;
+      g.fillText(sub, 350, 170);
+    }
+    g.restore();
+  }
+  function drawSizeScreen() {
+    drawTitle(ctx, '五子棋', '選擇棋盤大小');
+    for (let i = 0; i < SIZES.length; i++) {
+      const rc = BTN.size[i];
+      drawButton(ctx, 'size' + i, '', { rect: rc });
+      drawMiniGrid(ctx, rc.x + rc.w / 2, rc.y + 32, SIZES[i], 44);
+      ctx.fillStyle = '#3a2408'; ctx.font = 'bold 17px ' + FONT;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(SIZES[i] + ' 路', rc.x + rc.w / 2, rc.y + rc.h - 16);
+    }
+  }
+  function drawMiniGrid(g, cx, cy, n, maxSize) {
+    g.save();
+    const s = maxSize / (n - 1);
+    const half = maxSize / 2;
+    g.strokeStyle = 'rgba(60,35,10,0.65)'; g.lineWidth = 0.8;
+    for (let i = 0; i < n; i++) {
+      g.beginPath(); g.moveTo(cx - half, cy - half + i * s); g.lineTo(cx + half, cy - half + i * s); g.stroke();
+      g.beginPath(); g.moveTo(cx - half + i * s, cy - half); g.lineTo(cx - half + i * s, cy + half); g.stroke();
+    }
+    g.restore();
+  }
+  function drawModeScreen() {
+    drawTitle(ctx, '選擇模式', pendingSize + ' 路');
+    drawButton(ctx, 'single', '單人對電腦', { rect: BTN.single });
+    drawButton(ctx, 'pvp', '雙人對戰', { rect: BTN.pvp });
+    drawButton(ctx, 'back', '返回', { rect: BTN.back });
+  }
+  function drawColorScreen() {
+    drawTitle(ctx, '選擇執色', pendingSize + ' 路');
+    drawButton(ctx, 'black', '', { rect: BTN.black });
+    drawStone(ctx, BTN.black.x + BTN.black.w / 2, BTN.black.y + 85, BLACK, 42);
+    ctx.fillStyle = '#3a2408'; ctx.font = 'bold 26px ' + FONT;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('執黑（先行）', BTN.black.x + BTN.black.w / 2, BTN.black.y + 175);
+    drawButton(ctx, 'white', '', { rect: BTN.white });
+    drawStone(ctx, BTN.white.x + BTN.white.w / 2, BTN.white.y + 85, WHITE, 42);
+    ctx.fillStyle = '#3a2408'; ctx.font = 'bold 26px ' + FONT;
+    ctx.fillText('執白（後行）', BTN.white.x + BTN.white.w / 2, BTN.white.y + 175);
+    drawButton(ctx, 'back', '返回', { rect: BTN.back });
+  }
+
+  // ----------------------------- 對局畫面 -----------------------------
+  function drawHUD() {
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 17px ' + FONT;
+    ctx.fillStyle = '#e8d5ae';
+    ctx.textAlign = 'left';
+    ctx.fillText('五子棋　' + N + ' 路', 16, 20);
+    // 輪到誰
+    ctx.textAlign = 'right';
+    if (gameState === PLAYING) {
+      const label = aiThinking ? '電腦思考中…' :
+        (mode === 'pve' ? (currentPlayer === humanColor ? '輪到你' : '電腦回合') :
+          (currentPlayer === BLACK ? '黑方回合' : '白方回合'));
+      ctx.fillStyle = '#e8d5ae';
+      ctx.fillText(label, 684, 20);
+      drawStone(ctx, 684 - ctx.measureText(label).width - 16, 20, currentPlayer, 9);
+    } else if (gameState === BLACK_WINS || gameState === WHITE_WINS) {
+      ctx.fillStyle = '#ffd75e';
+      ctx.fillText(gameState === BLACK_WINS ? '黑方勝！' : '白方勝！', 684, 20);
+    }
+    ctx.restore();
+  }
+  function drawGameScreen() {
+    ctx.drawImage(boardCanvas, 0, 0);
+    // 棋子
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+      if (board[r][c] === EMPTY) continue;
+      const p = boardToScreen(r, c);
+      drawStone(ctx, p.x, p.y, board[r][c], stoneR, 1);
+    }
+    // 最後一手標記
+    if (lastMoveRow >= 0 && gameState === PLAYING) {
+      const p = boardToScreen(lastMoveRow, lastMoveCol);
+      ctx.strokeStyle = board[lastMoveRow][lastMoveCol] === BLACK ? 'rgba(255,120,90,0.9)' : 'rgba(220,60,40,0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(p.x, p.y, stoneR * 0.45, 0, Math.PI * 2); ctx.stroke();
+    }
+    // 勝利連線：動畫描繪＋金色光暈脈動
+    if (winLine) {
+      const now = performance.now();
+      const t = Math.min(1, (now - winAnimStart) / 650);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const pulse = t >= 1 ? 0.5 + 0.5 * Math.sin(now / 160) : 0;
+      const a = boardToScreen(winLine[0][0], winLine[0][1]);
+      const b = boardToScreen(winLine[winLine.length - 1][0], winLine[winLine.length - 1][1]);
+      const ex = a.x + (b.x - a.x) * ease;
+      const ey = a.y + (b.y - a.y) * ease;
+      ctx.save();
+      // 勝利棋子金色光暈
+      for (const [r, c] of winLine) {
+        const p = boardToScreen(r, c);
+        const gg = ctx.createRadialGradient(p.x, p.y, stoneR * 0.2, p.x, p.y, stoneR * 1.9);
+        gg.addColorStop(0, 'rgba(255,215,100,' + (0.28 + 0.20 * pulse).toFixed(3) + ')');
+        gg.addColorStop(1, 'rgba(255,215,100,0)');
+        ctx.fillStyle = gg;
+        ctx.beginPath(); ctx.arc(p.x, p.y, stoneR * 1.9, 0, Math.PI * 2); ctx.fill();
+      }
+      // 連線
+      ctx.strokeStyle = 'rgba(255,205,80,0.95)';
+      ctx.lineWidth = 5; ctx.lineCap = 'round';
+      ctx.shadowColor = 'rgba(255,190,60,0.9)';
+      ctx.shadowBlur = 10 + 8 * pulse;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(ex, ey); ctx.stroke();
+      // 描繪中的線端亮點
+      if (t < 1) {
+        ctx.fillStyle = 'rgba(255,240,180,0.9)';
+        ctx.beginPath(); ctx.arc(ex, ey, 4, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+    // 勝利瞬間閃光
+    if (flashStart && (gameState === BLACK_WINS || gameState === WHITE_WINS)) {
+      const ft = (performance.now() - flashStart) / 450;
+      if (ft < 1 && lastMoveRow >= 0) {
+        const p = boardToScreen(lastMoveRow, lastMoveCol);
+        const fr = 40 + ft * 260;
+        const fg = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, fr);
+        fg.addColorStop(0, 'rgba(255,230,150,' + (0.45 * (1 - ft)).toFixed(3) + ')');
+        fg.addColorStop(1, 'rgba(255,230,150,0)');
+        ctx.fillStyle = fg;
+        ctx.beginPath(); ctx.arc(p.x, p.y, fr, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    // 預覽（ghost）
+    if (hoverRC && gameState === PLAYING && !aiThinking &&
+        !(mode === 'pve' && currentPlayer !== humanColor) &&
+        board[hoverRC.r][hoverRC.c] === EMPTY) {
+      const p = boardToScreen(hoverRC.r, hoverRC.c);
+      drawStone(ctx, p.x, p.y, currentPlayer, stoneR, 0.4);
+    }
+    drawHUD();
+    // 底部按鈕
+    drawButton(ctx, 'toMenu', '回選單', { rect: BTN.toMenu });
+    drawButton(ctx, 'restart', '重新開始', { rect: BTN.restart });
+  }
+
+  // ----------------------------- 結果覆蓋層 -----------------------------
+  function drawOverlay() {
+    const t = Math.min(1, (performance.now() - overlayStart) / 380);
+    const e = easeOutBack(t);
+    const alpha = Math.min(1, t * 2);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(10,6,2,0.72)';
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    const pw = 420, ph = 300, px = (SCREEN_WIDTH - pw) / 2, py = 190;
+    ctx.save();
+    ctx.translate(350, py + ph / 2);
+    ctx.scale(e, e);
+    ctx.translate(-350, -(py + ph / 2));
+    ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 30;
+    const pg = ctx.createLinearGradient(0, py, 0, py + ph);
+    pg.addColorStop(0, '#e8c084'); pg.addColorStop(1, '#c08a45');
+    ctx.fillStyle = pg;
+    roundRect(ctx, px, py, pw, ph, 16); ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = 'rgba(60,35,10,0.9)'; ctx.lineWidth = 3;
+    roundRect(ctx, px, py, pw, ph, 16); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,240,205,0.6)'; ctx.lineWidth = 1.5;
+    roundRect(ctx, px + 4, py + 4, pw - 8, ph - 8, 12); ctx.stroke();
+
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#3a2408';
+    ctx.font = 'bold 40px ' + FONT;
+    let title = '';
+    if (gameState === BLACK_WINS) title = '⚫ 黑方勝！';
+    else if (gameState === WHITE_WINS) title = '⚪ 白方勝！';
+    else title = '和　局';
+    ctx.fillText(title, 350, py + 62);
+    ctx.font = '17px ' + FONT;
+    ctx.fillStyle = '#5a3c14';
+    ctx.fillText(gameState === DRAW ? '棋盤已滿' : '五子連線', 350, py + 115);
+    drawButton(ctx, 'again', '再玩一局', { rect: BTN.again });
+    drawButton(ctx, 'omenu', '回選單', { rect: BTN.omenu });
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ----------------------------- 彩帶 -----------------------------
+  function spawnConfetti(count, fromTop) {
+    const colors = ['#ffd75e', '#ff6b6b', '#6bd4ff', '#8dff6b', '#ff9de0', '#fff'];
+    for (let i = 0; i < count; i++) {
+      confetti.push(fromTop ? {
+        x: Math.random() * SCREEN_WIDTH, y: -20 - Math.random() * 140,
+        vx: (Math.random() - 0.5) * 1.6, vy: 1 + Math.random() * 2,
+        size: 5 + Math.random() * 7, rot: Math.random() * Math.PI,
+        vr: (Math.random() - 0.5) * 0.25,
+        phase: Math.random() * Math.PI * 2, alpha: 1,
+        color: colors[randInt(0, colors.length - 1)]
+      } : {
+        x: 350 + (Math.random() - 0.5) * 240, y: 250 + (Math.random() - 0.5) * 60,
+        vx: (Math.random() - 0.5) * 8, vy: -4 - Math.random() * 6,
+        size: 4 + Math.random() * 7, rot: Math.random() * Math.PI,
+        vr: (Math.random() - 0.5) * 0.3,
+        phase: Math.random() * Math.PI * 2, alpha: 1,
+        color: colors[randInt(0, colors.length - 1)]
+      });
+    }
+  }
+  function updateConfetti() {
+    for (const p of confetti) {
+      p.phase += 0.06;
+      p.x += p.vx + Math.sin(p.phase) * 0.7;
+      p.y += p.vy;
+      p.vy += 0.10;
+      p.vx *= 0.995;
+      p.rot += p.vr;
+      if (p.y > SCREEN_HEIGHT - 160) p.alpha = Math.max(0, p.alpha - 0.04);
+      if (p.alpha > 0 && p.y < SCREEN_HEIGHT + 20) {
+        ctx.save();
+        ctx.globalAlpha = p.alpha;
+        ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+        ctx.restore();
+      }
+    }
+    confetti = confetti.filter(p => p.alpha > 0 && p.y < SCREEN_HEIGHT + 20);
+  }
+
+  // ----------------------------- 主渲染 -----------------------------
+  function render() {
+    ctx.drawImage(deskCanvas, 0, 0);
+    if (screen === 'size') drawSizeScreen();
+    else if (screen === 'mode') drawModeScreen();
+    else if (screen === 'color') drawColorScreen();
+    else drawGameScreen();
+    if (overlayVisible) drawOverlay();
+    updateConfetti();
+    requestAnimationFrame(render);
+  }
+  // ----------------------------- 開新局 -----------------------------
+  function newGame() {
+    if (aiTimeout) { clearTimeout(aiTimeout); aiTimeout = null; }
+    if (overlayTimeout) { clearTimeout(overlayTimeout); overlayTimeout = null; }
+    layout();
+    board = [];
+    for (let r = 0; r < N; r++) board.push(new Array(N).fill(EMPTY));
+    currentPlayer = BLACK; gameState = PLAYING;
+    lastMoveRow = -1; lastMoveCol = -1; moveCount = 0;
+    winLine = null; overlayVisible = false; aiThinking = false;
+    winAnimStart = 0; flashStart = 0; overlayStart = 0;
+    confetti = [];
+    buildBoard();
+    if (mode === 'pve' && humanColor === WHITE) scheduleAI();
+  }
+
+  // ----------------------------- 五子棋勝負判定 -----------------------------
+  function findWinLine(r, c) {
+    const color = board[r][c];
+    for (const [dr, dc] of DIRS) {
+      const line = [[r, c]];
+      for (let s = 1; s < 5; s++) {
+        const nr = r + dr * s, nc = c + dc * s;
+        if (inB(nr, nc) && board[nr][nc] === color) line.push([nr, nc]); else break;
+      }
+      for (let s = 1; s < 5; s++) {
+        const nr = r - dr * s, nc = c - dc * s;
+        if (inB(nr, nc) && board[nr][nc] === color) line.unshift([nr, nc]); else break;
+      }
+      if (line.length >= 5) return line;
+    }
+    return null;
+  }
+
+  function showOverlay() {
+    overlayVisible = true;
+    overlayStart = performance.now();
+    if (gameState === DRAW) playDraw();
+    else spawnConfetti(90, true);
+  }
+
+  // ----------------------------- 落子入口 -----------------------------
+  function applyMove(r, c) {
+    if (gameState !== PLAYING) return false;
+    if (board[r][c] !== EMPTY) return false;
+    board[r][c] = currentPlayer;
+    playStone();
+    lastMoveRow = r; lastMoveCol = c; moveCount++;
+    const line = findWinLine(r, c);
+    if (line) {
+      winLine = line;
+      gameState = currentPlayer === BLACK ? BLACK_WINS : WHITE_WINS;
+      winAnimStart = flashStart = performance.now();
+      playWin();
+      spawnConfetti(150, false);
+      overlayTimeout = setTimeout(showOverlay, 1100);
+      return true;
+    }
+    if (moveCount >= N * N) { gameState = DRAW; showOverlay(); return true; }
+    currentPlayer = currentPlayer === BLACK ? WHITE : BLACK;
+    afterMove();
+    return true;
+  }
+
+  function afterMove() {
+    if (mode === 'pve' && currentPlayer === aiColor && gameState === PLAYING) scheduleAI();
+  }
+  // ----------------------------- AI：候選點 -----------------------------
+  function nearStoneCandidates() {
+    const set = new Set();
+    let any = false;
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+      if (board[r][c] === EMPTY) continue;
+      any = true;
+      for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+        const nr = r + dr, nc = c + dc;
+        if (inB(nr, nc) && board[nr][nc] === EMPTY) set.add(nr + ',' + nc);
+      }
+    }
+    if (!any) return [{ r: Math.floor(N / 2), c: Math.floor(N / 2) }];
+    return [...set].map(k => {
+      const [r, c] = k.split(',').map(Number);
+      return { r, c };
+    });
+  }
+
+  // ----------------------------- AI：五子棋 -----------------------------
+  function patternScore(count, open) {
+    if (count >= 5) return 10000000;
+    if (open === 0) return 0;
+    if (count === 4) return open === 2 ? 1000000 : 100000;
+    if (count === 3) return open === 2 ? 50000 : 5000;
+    if (count === 2) return open === 2 ? 2000 : 200;
+    if (count === 1) return open === 2 ? 100 : 10;
+    return 0;
+  }
+  function evalPoint(r, c, color) {
+    let total = 0;
+    for (const [dr, dc] of DIRS) {
+      let count = 1, openEnds = 0, s;
+      s = 1;
+      while (inB(r + dr * s, c + dc * s) && board[r + dr * s][c + dc * s] === color) { count++; s++; }
+      if (inB(r + dr * s, c + dc * s) && board[r + dr * s][c + dc * s] === EMPTY) openEnds++;
+      s = 1;
+      while (inB(r - dr * s, c - dc * s) && board[r - dr * s][c - dc * s] === color) { count++; s++; }
+      if (inB(r - dr * s, c - dc * s) && board[r - dr * s][c - dc * s] === EMPTY) openEnds++;
+      total += patternScore(count, openEnds);
+    }
+    return total;
+  }
+  function gomokuAI() {
+    const cands = nearStoneCandidates();
+    let best = null, bestScore = -Infinity;
+    const mid = (N - 1) / 2;
+    for (const { r, c } of cands) {
+      const atk = evalPoint(r, c, aiColor);
+      const def = evalPoint(r, c, humanColor);
+      const centerBias = 12 - (Math.abs(r - mid) + Math.abs(c - mid)) * 0.4;
+      const s = atk + def * 0.9 + centerBias + Math.random() * 2;
+      if (s > bestScore) { bestScore = s; best = { r, c }; }
+    }
+    return best;
+  }
+
+  // ----------------------------- AI 排程 -----------------------------
+  function scheduleAI() {
+    if (aiTimeout) clearTimeout(aiTimeout);
+    aiThinking = true;
+    aiTimeout = setTimeout(() => {
+      aiTimeout = null;
+      aiThinking = false;
+      if (gameState !== PLAYING || screen !== 'game') return;
+      const mv = gomokuAI();
+      if (mv) applyMove(mv.r, mv.c);
+    }, 400);
+  }
+
+  // ----------------------------- 輸入 -----------------------------
+  function activeButtons() {
+    if (overlayVisible) return { again: BTN.again, omenu: BTN.omenu };
+    switch (screen) {
+      case 'size': return { size0: BTN.size[0], size1: BTN.size[1], size2: BTN.size[2], size3: BTN.size[3] };
+      case 'mode': return { single: BTN.single, pvp: BTN.pvp, back: BTN.back };
+      case 'color': return { black: BTN.black, white: BTN.white, back: BTN.back };
+      case 'game': return { toMenu: BTN.toMenu, restart: BTN.restart };
+    }
+    return {};
+  }
+  function hitButton(x, y) {
+    const btns = activeButtons();
+    for (const key in btns) {
+      if (pointInRect(x, y, btns[key])) return key;
+    }
+    return null;
+  }
+  function toDesign(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * SCREEN_WIDTH / rect.width,
+      y: (e.clientY - rect.top) * SCREEN_HEIGHT / rect.height
+    };
+  }
+  function pointToCell(x, y) {
+    const c = Math.round((x - offX) / cell), r = Math.round((y - offY) / cell);
+    if (!inB(r, c)) return null;
+    const p = boardToScreen(r, c);
+    if (Math.hypot(x - p.x, y - p.y) > cell * 0.45) return null;
+    return { r, c };
+  }
+
+  function handleKey(key) {
+    playClick();
+    switch (key) {
+      case 'size0': case 'size1': case 'size2': case 'size3':
+        N = SIZES[Number(key.slice(4))]; pendingSize = N; screen = 'mode'; break;
+      case 'single': mode = 'pve'; screen = 'color'; break;
+      case 'pvp': mode = 'pvp'; screen = 'game'; newGame(); break;
+      case 'black': humanColor = BLACK; aiColor = WHITE; screen = 'game'; newGame(); break;
+      case 'white': humanColor = WHITE; aiColor = BLACK; screen = 'game'; newGame(); break;
+      case 'back':
+        if (screen === 'mode') screen = 'size';
+        else if (screen === 'color') screen = 'mode';
+        break;
+      case 'toMenu':
+        if (aiTimeout) { clearTimeout(aiTimeout); aiTimeout = null; }
+        if (overlayTimeout) { clearTimeout(overlayTimeout); overlayTimeout = null; }
+        aiThinking = false; overlayVisible = false; confetti = [];
+        screen = 'size';
+        break;
+      case 'restart': newGame(); break;
+      case 'again': newGame(); break;
+      case 'omenu':
+        if (overlayTimeout) { clearTimeout(overlayTimeout); overlayTimeout = null; }
+        overlayVisible = false; confetti = [];
+        screen = 'size';
+        break;
+    }
+  }
+
+  canvas.addEventListener('mousemove', e => {
+    const { x, y } = toDesign(e);
+    hoverKey = hitButton(x, y);
+    hoverRC = null;
+    if (!hoverKey && screen === 'game' && !overlayVisible && gameState === PLAYING) {
+      hoverRC = pointToCell(x, y);
+    }
+    canvas.style.cursor = (hoverKey || hoverRC) ? 'pointer' : 'default';
+  });
+  canvas.addEventListener('mousedown', e => {
+    const { x, y } = toDesign(e);
+    pressedKey = hitButton(x, y);
+    ensureAudio();
+  });
+  canvas.addEventListener('mouseup', e => {
+    const { x, y } = toDesign(e);
+    const key = hitButton(x, y);
+    if (key && key === pressedKey) { pressedKey = null; handleKey(key); return; }
+    pressedKey = null;
+    // 棋盤點擊
+    if (screen === 'game' && !overlayVisible) {
+      const rc = pointToCell(x, y);
+      if (!rc) return;
+      if (gameState !== PLAYING || aiThinking) return;
+      if (mode === 'pve' && currentPlayer !== humanColor) return;
+      applyMove(rc.r, rc.c);
+    }
+  });
+  canvas.addEventListener('mouseleave', () => { hoverKey = null; hoverRC = null; pressedKey = null; });
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'r' || e.key === 'R' || e.key === ' ') {
+      if (screen === 'game' && !overlayVisible) {
+        e.preventDefault();
+        ensureAudio();
+        newGame();
+      }
+    }
+  });
+
+  // ----------------------------- 啟動 -----------------------------
+  canvas.width = SCREEN_WIDTH;
+  canvas.height = SCREEN_HEIGHT;
+  buildDesk();
+  N = 19; layout(); buildBoard();   // 預備棋盤（選單背景不需要，但保持狀態一致）
+
+  // 測試鉤子（僅供自動化驗證，不影響遊戲）
+  window.__dbg = {
+    state: () => ({ screen, gameState, currentPlayer, N, mode, humanColor, aiColor, overlayVisible, aiThinking, lastMove: [lastMoveRow, lastMoveCol] }),
+    board: () => board.map(row => row.slice()),
+    forcePlace: (r, c, color) => { board[r][c] = color; },
+    apply: (r, c) => applyMove(r, c),
+    key: (k) => handleKey(k)
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>
